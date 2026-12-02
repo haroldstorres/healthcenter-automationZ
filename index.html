@@ -907,11 +907,19 @@ function ykIssues(D){
   if(D&&D.rx)add('Must fix','Prescriptions in this period with a medicine that has no route',D.rx.filter(r=>ids.has(r.pid)&&(r.items||[]).some(i=>i.drug&&!i.route)).map(r=>(r.pname||r.pid)+' ('+r.d+')'));
   return L
 }
+// Printable list of enrolled patients (the clinic's own masterlist; not a PhilHealth document)
+function ykPrint(){
+  const en=P.filter(p=>p.yak&&p.yak.st==='enrolled').sort((a,b)=>pn(a).localeCompare(pn(b)));
+  if(!en.length)return sAlert('No enrolled patients to print.');
+  printList('YAKAP enrolled patients ('+en.length+')',['#','Patient ID','Name','Birthdate','PhilHealth no.','YES reference','Selected','Enrolled','FPE','PhilHealth Check'],en.map((p,i)=>[i+1,p.id,pn(p),p.dob||'',p.ph||'',p.yak.ref||'',p.yak.selDate||'',p.yak.date||'',p.fpe?p.fpe.date:'',p.yak.pcu&&p.yak.pcu.ok?p.yak.pcu.date:'']));
+  lg('Printed YAKAP enrolled list')
+}
 function ykHtml(D){
   const L=ykIssues(D);
-  if(!L.length)return '<p style="margin:0"><span class="tg ok">No problems found</span> in the YAKAP records.</p>';
+  const pb='<p style="margin:0 0 10px"><button type="button" class="bt g" onclick="ykPrint()">Print enrolled patients list</button></p>';
+  if(!L.length)return pb+'<p style="margin:0"><span class="tg ok">No problems found</span> in the YAKAP records.</p>';
   const cls={'Must fix':'er','Should fix':'wa'};
-  return `<table><thead><tr><th>Level</th><th>Check</th><th>Count</th></tr></thead><tbody>${L.map(x=>`<tr><td><span class="tg ${cls[x.sev]||'mt'}">${x.sev}</span></td><td>${E(x.t)}<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--mu);font-size:13px">Show names</summary><div style="font-size:13px">${x.names.slice(0,50).map(E).join('<br>')}${x.n>50?'<br>and '+(x.n-50)+' more (they are all in the CSV)':''}</div></details></td><td>${x.n}</td></tr>`).join('')}</tbody></table><p style="color:var(--mu);font-size:13px;margin:6px 0 0">"Must fix" items would likely be rejected by PhilHealth. This is the clinic's own check, not PhilHealth's validator. Visit and prescription checks use the dates chosen above.</p>`
+  return pb+`<table><thead><tr><th>Level</th><th>Check</th><th>Count</th></tr></thead><tbody>${L.map(x=>`<tr><td><span class="tg ${cls[x.sev]||'mt'}">${x.sev}</span></td><td>${E(x.t)}<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--mu);font-size:13px">Show names</summary><div style="font-size:13px">${x.names.slice(0,50).map(E).join('<br>')}${x.n>50?'<br>and '+(x.n-50)+' more (they are all in the CSV)':''}</div></details></td><td>${x.n}</td></tr>`).join('')}</tbody></table><p style="color:var(--mu);font-size:13px;margin:6px 0 0">"Must fix" items would likely be rejected by PhilHealth. This is the clinic's own check, not PhilHealth's validator. Visit and prescription checks use the dates chosen above.</p>`
 }
 function rpSections(){
   const c=RP.c,D=RP.d,pct=(a,b)=>b?Math.round(a/b*100)+'%':'-',S=[];
@@ -1467,13 +1475,20 @@ const pcuToday=p=>!!(p.yak&&p.yak.pcu&&p.yak.pcu.ok&&p.yak.pcu.date===today());
 const yakRenew=p=>{const y=p.yak||{};return y.st==='enrolled'&&!!y.date&&dayDiff(today(),y.date)>=365};
 // What an FPE still lacks (older FPE records were saved before these questions existed)
 const fpeGaps=f=>{const h=(f&&f.hx)||{},g=[];if(!(h.pmh&&h.pmh.length))g.push('medical history');if(!(h.fh&&h.fh.length))g.push('family history');if(!h.imm)g.push('immunization history');return g};
+// Four-step progress: Selection, FPE, Empanelment, Consultation (Consultation = a visit on or after the enrollment date; needs the visit history to be loaded)
+const yakSteps=p=>{
+  const y=p.yak||{},on=!!y.st&&y.st!=='none',en=y.st==='enrolled',vl=(typeof VH!=='undefined'&&pid===p.id&&Array.isArray(VH))?VH:null,
+    cn=en&&vl?vl.some(v=>v.d&&y.date&&v.d>=y.date):null;
+  return [['Selection',on,y.selDate||''],['FPE',!!p.fpe,p.fpe?p.fpe.date:''],['Empanelment',en,en?y.date:''],['Consultation',cn,cn===null?'':'']]
+};
+const yakTrack=p=>`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px">${yakSteps(p).map((s,i)=>`<div style="flex:1 1 130px;min-width:0;padding:6px 10px;border-radius:8px;border:1px solid ${s[1]?'var(--ok,#16a34a)':'var(--bd)'};font-size:13px"><b>${i+1}. ${s[0]}</b><br><span style="color:${s[1]?'var(--ok,#16a34a)':'var(--mu)'}">${s[1]?'Done'+(s[2]?' '+E(s[2]):''):s[1]===null?'Open the visit history':'Not yet'}</span></div>`).join('')}</div>`;
 const yakCard=(p,upd)=>{
   const y=p.yak||{st:'none'},ok=y.st==='enrolled',pc=y.pcu,on=!!y.st&&y.st!=='none';
   const mu=t=>`<span style="color:var(--mu)">${t}</span>`,
     cell=(l,v)=>`<div style="min-width:0"><small style="display:block;color:var(--mu);font-size:12px;margin-bottom:2px">${l}</small><div style="overflow-wrap:anywhere">${v}</div></div>`;
   const fpeV=p.fpe?'Done on '+E(p.fpe.date)+(fpeGaps(p.fpe).length?' <span class="tg wa">Needs update</span>':''):mu('Not done yet'),
     pcV=!on?mu('Not applicable'):pc?`${E(pc.date)} <span class="tg ${pc.ok?(pcuToday(p)?'ok':'mt'):'er'}">${pc.ok?(pcuToday(p)?'Done today':'Not done today'):'Not verified'}</span><small style="display:block;color:var(--mu)">${E((PCU_M.find(m=>m[0]===pc.method)||['',pc.method])[1])}${pc.no?' | '+E(pc.no):''}</small>`:mu('Not recorded');
-  return `<div class="cd" id="yakc" style="border-left:4px solid ${ok?'var(--ok,#16a34a)':'var(--mu)'}"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 class="h3i" style="flex-wrap:wrap">${pfSvg('shield',20)}YAKAP empanelment <span class="tg ${ok?'ok':'mt'}" style="font-weight:400">${E(yakLabel(y.st))}</span>${yakRenew(p)?'<span class="tg wa" style="font-weight:400">Renewal due</span>':''}</h3><div style="display:flex;gap:8px;flex-wrap:wrap">${CROLES.includes(U.role)?`<button type="button" class="bt${p.fpe?' g':''}" onclick="fpeOpen('${p.id}')">${p.fpe?'View / edit FPE':'Start FPE'}</button>`:''}${upd&&on?`<button type="button" class="bt g" onclick="pcuOpen('${p.id}')">PhilHealth Check</button>`:''}${upd?`<button type="button" class="bt g" onclick="yakOpen('${p.id}')">Update</button>`:''}</div></div>`
+  return `<div class="cd" id="yakc" style="border-left:4px solid ${ok?'var(--ok,#16a34a)':'var(--mu)'}"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 class="h3i" style="flex-wrap:wrap">${pfSvg('shield',20)}YAKAP empanelment <span class="tg ${ok?'ok':'mt'}" style="font-weight:400">${E(yakLabel(y.st))}</span>${yakRenew(p)?'<span class="tg wa" style="font-weight:400">Renewal due</span>':''}</h3><div style="display:flex;gap:8px;flex-wrap:wrap">${CROLES.includes(U.role)?`<button type="button" class="bt${p.fpe?' g':''}" onclick="fpeOpen('${p.id}')">${p.fpe?'View / edit FPE':'Start FPE'}</button>`:''}${upd&&on?`<button type="button" class="bt g" onclick="pcuOpen('${p.id}')">PhilHealth Check</button>`:''}${upd?`<button type="button" class="bt g" onclick="yakOpen('${p.id}')">Update</button>`:''}</div></div>`+yakTrack(p)
   +`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px 20px;margin-top:14px;padding-top:12px;border-top:1px solid var(--bd)">`
   +cell('PhilHealth number',p.ph?E(p.ph):mu('Not recorded. Required to enroll.'))
   +cell('Enrolled on',y.date?E(y.date):mu('-'))
@@ -1486,7 +1501,7 @@ const yakCard=(p,upd)=>{
 function yakOpen(id){
   const p=P.find(x=>x.id===id);if(!p)return;
   const y=p.yak||{st:'none'};
-  fmShow('YAKAP empanelment',pn(p),`<label>Status</label><select id="yk1">${YAK_STATUS.map(x=>`<option value="${x[0]}" ${x[0]===y.st?'selected':''}>${x[1]}</option>`).join('')}</select><label style="margin-top:10px">Enrollment date</label><input id="yk2" type="date" max="${today()}" value="${E(y.date||'')}"><label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input id="yk3" type="checkbox" style="width:auto" ${y.yes?'checked':''}><span>Patient signed the YAKAP Empanelment Slip (YES)</span></label><label style="margin-top:10px">YES reference number</label><input id="yk4" maxlength="40" autocomplete="off" placeholder="From the YES transaction" value="${E(y.ref||'')}" style="text-transform:uppercase"><div class="er2" id="yke"></div>`,'Save',`yakSave('${id}')`)
+  fmShow('YAKAP empanelment',pn(p),`<label>Status</label><select id="yk1">${YAK_STATUS.map(x=>`<option value="${x[0]}" ${x[0]===y.st?'selected':''}>${x[1]}</option>`).join('')}</select><label style="margin-top:10px">Date the patient chose our clinic (Selection)</label><input id="yk5" type="date" max="${today()}" value="${E(y.selDate||'')}"><label style="margin-top:10px">Enrollment date</label><input id="yk2" type="date" max="${today()}" value="${E(y.date||'')}"><label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input id="yk3" type="checkbox" style="width:auto" ${y.yes?'checked':''}><span>Patient signed the YAKAP Empanelment Slip (YES)</span></label><label style="margin-top:10px">YES reference number</label><input id="yk4" maxlength="40" autocomplete="off" placeholder="From the YES transaction" value="${E(y.ref||'')}" style="text-transform:uppercase"><div class="er2" id="yke"></div>`,'Save',`yakSave('${id}')`)
 }
 // Record the result of the PhilHealth Check done in PhilHealth's own system (the app does not connect to it)
 function pcuOpen(id){
@@ -1553,7 +1568,10 @@ async function fpeSave(id){
 }
 async function yakSave(id){
   const p=P.find(x=>x.id===id),er=$('yke');if(!p)return;
-  const y={...(p.yak||{}),st:$('yk1').value,date:$('yk2').value,yes:$('yk3').checked,ref:$('yk4').value.trim().toUpperCase()};
+  const y={...(p.yak||{}),st:$('yk1').value,date:$('yk2').value,yes:$('yk3').checked,ref:$('yk4').value.trim().toUpperCase(),selDate:$('yk5').value};
+  if(y.selDate&&y.selDate>today())return er.textContent='The selection date cannot be in the future.';
+  if(y.st!=='none'&&!y.selDate)y.selDate=y.date||today();
+  if(y.selDate&&y.date&&y.date<y.selDate)return er.textContent='The enrollment date cannot be before the selection date.';
   if(y.ref&&!/^[A-Z0-9\-\/]{4,40}$/.test(y.ref))return er.textContent='The YES reference number can only have letters, numbers, dashes and slashes (4 to 40 characters).';
   if(y.st==='enrolled'){
     if(!p.ph)return er.textContent='Add the patient PhilHealth number first (Edit patient).';
@@ -1562,7 +1580,7 @@ async function yakSave(id){
     if(!y.ref)return er.textContent='Enter the YES reference number.';
     if(!y.date)return er.textContent='Enter the enrollment date.';
   }
-  if(y.st==='none'){y.date='';y.yes=false;y.ref=''}
+  if(y.st==='none'){y.date='';y.yes=false;y.ref='';y.selDate=''}
   fmBusy(true);
   try{
     await updateDoc(doc(db,'patients',id),{yak:y,yakBy:U.name,yakAt:serverTimestamp()});
@@ -1612,7 +1630,7 @@ async function view(id,np,quiet){lastPut('prof',id);
   pid=id;pg='prof';if(!quiet){lg('Viewed '+id);R();scrollTo(0,0)}
   const lv=LV[U.role]||'basic',h=$('hist'),PR=lv==='full'&&(U.role==='doctor'||canRx());if(lv==='basic')return;if(lv==='full'&&quiet!==1){loadLabH(id);loadPnH(id)}
   try{
-    const s=await getDocs(query(collection(db,lv==='full'?'visits':'prescriptions'),where('pid','==',id))),l=s.docs.map(d=>d.data()).sort((a,b)=>(b.d||'').localeCompare(a.d||'')||((b.at?.seconds||0)-(a.at?.seconds||0)));VH=l;RXM={};setTimeout(gwPaint,0);
+    const s=await getDocs(query(collection(db,lv==='full'?'visits':'prescriptions'),where('pid','==',id))),l=s.docs.map(d=>d.data()).sort((a,b)=>(b.d||'').localeCompare(a.d||'')||((b.at?.seconds||0)-(a.at?.seconds||0)));VH=l;RXM={};setTimeout(gwPaint,0);{const pp=P.find(x=>x.id===id),c=$('yakc');if(pp&&c&&lv==='full')c.outerHTML=yakCard(pp,canEdit())}
     if(lv==='full'){try{(await getDocs(query(collection(db,'prescriptions'),where('pid','==',id)))).docs.forEach(d=>{const r=d.data();RXM[(r.d||'')+'|'+(r.rx||'')]=r})}catch(e){}}
     const vt=v=>{const a=v.vitals||{},o=[];if(a.bps!=null&&a.bpd!=null)o.push('BP '+a.bps+'/'+a.bpd);if(a.t!=null)o.push('T '+a.t+'°C');if(a.pr!=null)o.push('PR '+a.pr);if(a.rr!=null)o.push('RR '+a.rr);if(a.o2!=null)o.push('SpO2 '+a.o2+'%');if(a.wt!=null)o.push(a.wt+' kg');if(a.ht!=null)o.push(a.ht+' cm');return o.join(', ')};
     const fo=lv==='full'?l.find(v=>v.fuOpen&&v.fu):null;
@@ -3747,6 +3765,6 @@ document.addEventListener('change',e=>{
 });
 addEventListener('keydown',e=>{if(e.key==='Escape'&&DPS){dpClose();e.stopImmediatePropagation()}},true);
 addEventListener('resize',dpPlace);addEventListener('scroll',dpPlace,true);
-Object.assign(window,{gsrKey,LDEF,setIcdCustom,ceAdd,ceKey,ceRm,ceReset,icdAddC,icdRmC,roomStep,dh3Hold,dh3Spin,icdSearch,icdPick,icdRemove,dh3SetDrag,dhSet,dh3Layer,dh3Zoom,dh3Reset,yakOpen,yakSave,fpeOpen,fpeSave,pcuOpen,pcuSave,fpeNone,fpeCalc,rxAuto,rxManual,rxUse,setRefs,RFDEF,ntMute,ntToggle,ntGo,setTab,setReasons,RSDEF,invTab,invSetK,invSq,invSetT,invSetR,invQuick,invPrintStock,invCsvStock,invPrintRo,invCsvRo,invPrintHist,invCsvHist,invPrintSum,invCsvSum,callQ,oxOpen,oxPick,oxSave,setLabAttach,setLabRole,lbPick,lbRm,lbView,lbVX,stCall,stDone,stBack,snSync,phIn,rfSetF,rfSq,rfSet,rfRet,mcSetR,mcApply,mcSq,mcDoc,mcCsv,rxDspOpen,rxDspChg,rxDspGo,rxWarn,qNew,rxOpen,rxSave,vxIn,vxInSave,vxAdj,vaChg,vxAdjSave,fuQuick,fuDone,fuAll,fuSetF,fuSetT,fuSetB,fuSq,fuPrint,pnSetF,pnSetB,pnSq,pnPrint,pnPick,pnFind,pnForm,pnEdd,pnSave,pnVisit,pnNv,pnVisitSave,pnClose,pnCloseSave,pnBanner,rmRx,rpGo,rpPreset,rpPrint,rpCsv,ioFile,ioShow,ioRun,ioTemplate,ioExport,goBack,dmOpen,dmMed,dmClose,dmGo,stSearch,stFlt,siOpen,siClose,siSum,siSave,saOpen,saChg,saSave,slF,slCsv,ahOpen,ahSave,dxPer,dxPick,pSort,addDev,removeDev,plSum,dvTab,annDuChange,$,rows,go,out,doLogin,doSetup,view,save,addStaff,setActive,loadDemo,setPower,setIdle,viewAs,imSet,imGive,setLabTests,lbSave,setVitalsRole,setReasonRole,rOpen,rSave,qClose,backupAll,stNew,dispense,stSave,stAdd,fmClose,stFill,seClose,seSave,vOpen,vSave,removeUser,editP,saveEdit,delP,sq,openHH,addMember,qAdd,qAskV,qVGo,qVX,qAddP,qSearch,qCancel,startQ,startC,releaseQ,brChg,savePlaces,plRow,apApprove,apReject,saveRxApprove,setRxRole,editLic,lhPick,lhNoLogo,lhSave,printRx,certOpen,certGo,setAnnRole,setSound,postAnn,clearAnn,recallQ,setMyRoom,setRooms,cSearch,rmRx,saveC,cancelC});
+Object.assign(window,{ykPrint,gsrKey,LDEF,setIcdCustom,ceAdd,ceKey,ceRm,ceReset,icdAddC,icdRmC,roomStep,dh3Hold,dh3Spin,icdSearch,icdPick,icdRemove,dh3SetDrag,dhSet,dh3Layer,dh3Zoom,dh3Reset,yakOpen,yakSave,fpeOpen,fpeSave,pcuOpen,pcuSave,fpeNone,fpeCalc,rxAuto,rxManual,rxUse,setRefs,RFDEF,ntMute,ntToggle,ntGo,setTab,setReasons,RSDEF,invTab,invSetK,invSq,invSetT,invSetR,invQuick,invPrintStock,invCsvStock,invPrintRo,invCsvRo,invPrintHist,invCsvHist,invPrintSum,invCsvSum,callQ,oxOpen,oxPick,oxSave,setLabAttach,setLabRole,lbPick,lbRm,lbView,lbVX,stCall,stDone,stBack,snSync,phIn,rfSetF,rfSq,rfSet,rfRet,mcSetR,mcApply,mcSq,mcDoc,mcCsv,rxDspOpen,rxDspChg,rxDspGo,rxWarn,qNew,rxOpen,rxSave,vxIn,vxInSave,vxAdj,vaChg,vxAdjSave,fuQuick,fuDone,fuAll,fuSetF,fuSetT,fuSetB,fuSq,fuPrint,pnSetF,pnSetB,pnSq,pnPrint,pnPick,pnFind,pnForm,pnEdd,pnSave,pnVisit,pnNv,pnVisitSave,pnClose,pnCloseSave,pnBanner,rmRx,rpGo,rpPreset,rpPrint,rpCsv,ioFile,ioShow,ioRun,ioTemplate,ioExport,goBack,dmOpen,dmMed,dmClose,dmGo,stSearch,stFlt,siOpen,siClose,siSum,siSave,saOpen,saChg,saSave,slF,slCsv,ahOpen,ahSave,dxPer,dxPick,pSort,addDev,removeDev,plSum,dvTab,annDuChange,$,rows,go,out,doLogin,doSetup,view,save,addStaff,setActive,loadDemo,setPower,setIdle,viewAs,imSet,imGive,setLabTests,lbSave,setVitalsRole,setReasonRole,rOpen,rSave,qClose,backupAll,stNew,dispense,stSave,stAdd,fmClose,stFill,seClose,seSave,vOpen,vSave,removeUser,editP,saveEdit,delP,sq,openHH,addMember,qAdd,qAskV,qVGo,qVX,qAddP,qSearch,qCancel,startQ,startC,releaseQ,brChg,savePlaces,plRow,apApprove,apReject,saveRxApprove,setRxRole,editLic,lhPick,lhNoLogo,lhSave,printRx,certOpen,certGo,setAnnRole,setSound,postAnn,clearAnn,recallQ,setMyRoom,setRooms,cSearch,rmRx,saveC,cancelC});
 ['stAdd','siOpen','pnVisit','pnForm','vxIn'].forEach(fmWrap);
 </script></body></html>
