@@ -842,7 +842,7 @@ function rpCalc(){
   c.brg=Object.entries(b).sort((x,y)=>y[1]-x[1]);
   // YAKAP enrolment, from the patient records
   const en=P.filter(p=>p.yak&&p.yak.st==='enrolled'),enIds=new Set(en.map(p=>p.id));
-  c.yak={pts:P.length,fpe:P.filter(p=>p.fpe).length,en:en.length,pend:P.filter(p=>p.yak&&p.yak.st==='pending').length,enNew:en.filter(p=>p.yak.date&&p.yak.date>=f&&p.yak.date<=t).length,enSeen:new Set(vs.filter(v=>enIds.has(v.pid)).map(v=>v.pid)).size};
+  c.yak={pts:P.length,fpe:P.filter(p=>p.fpe).length,en:en.length,pend:P.filter(p=>p.yak&&p.yak.st==='pending').length,sel:P.filter(p=>p.yak&&p.yak.st==='selected').length,enNew:en.filter(p=>p.yak.date&&p.yak.date>=f&&p.yak.date<=t).length,enSeen:new Set(vs.filter(v=>enIds.has(v.pid)).map(v=>v.pid)).size};
   // patients seen by sex and age
   const seen=new Map();vs.forEach(v=>{if(!seen.has(v.pid))seen.set(v.pid,pm.get(v.pid))});
   const bands=[['Under 5',0,4],['5-17',5,17],['18-59',18,59],['60 and over',60,200]];
@@ -883,11 +883,43 @@ function rpCalc(){
   }
   return c
 }
+// One row per day (or per month for long periods): consultations and different patients seen
+function encRows(D){
+  if(!D||!D.vs)return null;const by=new Map(),mo=dayDiff(RP.to,RP.from)+1>62;
+  D.vs.forEach(v=>{if(!v.d)return;const k=mo?v.d.slice(0,7):v.d;let o=by.get(k);if(!o){o={c:0,p:new Set()};by.set(k,o)}o.c++;o.p.add(v.pid)});
+  return{mo,rows:[...by.keys()].sort().map(k=>{const o=by.get(k);return[k,o.c,o.p.size]})}
+}
+// Problems in the YAKAP records that PhilHealth would reject or question
+function ykIssues(D){
+  const L=[],pt=P.filter(p=>p.yak&&p.yak.st&&p.yak.st!=='none'),en=pt.filter(p=>p.yak.st==='enrolled'),ids=new Set(pt.map(p=>p.id));
+  const add=(sev,t,a)=>{if(a.length)L.push({sev,t,n:a.length,names:a.map(x=>typeof x==='string'?x:pn(x)+' ('+x.id+')')})};
+  add('Must fix','No PhilHealth number',pt.filter(p=>!p.ph));
+  add('Must fix','Enrolled without a First Patient Encounter (FPE)',en.filter(p=>!p.fpe));
+  add('Must fix','Enrolled without a YES reference number',en.filter(p=>!p.yak.ref));
+  add('Must fix','Enrolled without an enrollment date',en.filter(p=>!p.yak.date));
+  add('Should fix','FPE has no medical, family or immunization history',pt.filter(p=>p.fpe&&fpeGaps(p.fpe).length));
+  add('Should fix','No successful PhilHealth Check on record',en.filter(p=>!(p.yak.pcu&&p.yak.pcu.ok)));
+  add('Check','Enrolled more than 12 months ago (renewal due)',en.filter(yakRenew));
+  if(D&&D.vs){
+    add('Must fix','Visits in this period without an ICD-10 diagnosis',D.vs.filter(v=>ids.has(v.pid)&&!(v.icd&&v.icd.length)).map(v=>(v.pname||v.pid)+' ('+v.d+')'));
+    const seen=new Set(D.vs.map(v=>v.pid));add('Check','Enrolled patients not seen in this period',en.filter(p=>!seen.has(p.id)))
+  }
+  if(D&&D.rx)add('Must fix','Prescriptions in this period with a medicine that has no route',D.rx.filter(r=>ids.has(r.pid)&&(r.items||[]).some(i=>i.drug&&!i.route)).map(r=>(r.pname||r.pid)+' ('+r.d+')'));
+  return L
+}
+function ykHtml(D){
+  const L=ykIssues(D);
+  if(!L.length)return '<p style="margin:0"><span class="tg ok">No problems found</span> in the YAKAP records.</p>';
+  const cls={'Must fix':'er','Should fix':'wa'};
+  return `<table><thead><tr><th>Level</th><th>Check</th><th>Count</th></tr></thead><tbody>${L.map(x=>`<tr><td><span class="tg ${cls[x.sev]||'mt'}">${x.sev}</span></td><td>${E(x.t)}<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--mu);font-size:13px">Show names</summary><div style="font-size:13px">${x.names.slice(0,50).map(E).join('<br>')}${x.n>50?'<br>and '+(x.n-50)+' more (they are all in the CSV)':''}</div></details></td><td>${x.n}</td></tr>`).join('')}</tbody></table><p style="color:var(--mu);font-size:13px;margin:6px 0 0">"Must fix" items would likely be rejected by PhilHealth. This is the clinic's own check, not PhilHealth's validator. Visit and prescription checks use the dates chosen above.</p>`
+}
 function rpSections(){
   const c=RP.c,D=RP.d,pct=(a,b)=>b?Math.round(a/b*100)+'%':'-',S=[];
   S.push(['Summary',rpTab(['Measure','Value'],[['Consultations',c.cons],['Patients seen',c.uniq],['New patients registered',c.newp],['Referrals',c.refs]].concat(c.u2!==undefined?[['Children under 2 with complete vaccines (as of today)',c.u2ok+' of '+c.u2+' ('+pct(c.u2ok,c.u2)+')']]:[]),'')]);
+  {const e=encRows(D);if(e)S.push(['Consultations per '+(e.mo?'month':'day'),rpTab([e.mo?'Month':'Date','Consultations','Different patients'],e.rows,'No consultations in this period.')])}
   S.push(['Morbidity: most common diagnoses',D.vs===null?'<p class="er2">Could not load consultations.</p>':rpTab(['Diagnosis','Total','Male','Female','Under 5','5-17','18-59','60+'],c.morb.slice(0,25).map(r=>[r.n,r.t,r.M,r.F,r.u5,r.c,r.a,r.s]),'No consultations with a diagnosis in this period.')+(c.morb.length>25?`<p style="color:var(--mu);font-size:13px">Showing the top 25 of ${c.morb.length} diagnoses.</p>`:'')+'<p style="color:var(--mu);font-size:13px;margin:6px 0 0">Counted from the typed diagnosis. A visit with two diseases counts once for each.</p>']);
-  S.push(['YAKAP and patient registry',rpTab(['Measure','Value'],[['Registered patients (all time)',c.yak.pts],['First Patient Encounter (FPE) completed',c.yak.fpe+' of '+c.yak.pts+' ('+pct(c.yak.fpe,c.yak.pts)+')'],['YAKAP enrolled (all time)',c.yak.en],['YAKAP pending (YES slip not signed)',c.yak.pend],['Enrolled within this period',c.yak.enNew],['Enrolled patients seen within this period',c.yak.enSeen]],'')]);
+  S.push(['YAKAP and patient registry',rpTab(['Measure','Value'],[['Registered patients (all time)',c.yak.pts],['First Patient Encounter (FPE) completed',c.yak.fpe+' of '+c.yak.pts+' ('+pct(c.yak.fpe,c.yak.pts)+')'],['YAKAP enrolled (all time)',c.yak.en],['YAKAP pending (YES slip not signed)',c.yak.pend],['Chose our clinic, not yet enrolled',c.yak.sel],['Enrolled within this period',c.yak.enNew],['Enrolled patients seen within this period',c.yak.enSeen]],'')]);
+  S.push(['YAKAP data check',ykHtml(D)]);
   S.push(['Patients seen by age and sex',D.vs===null?'':rpTab(['Age group','Male','Female','Total'],c.seen,'')+(c.seenNoAge?`<p style="color:var(--mu);font-size:13px;margin:6px 0 0">${c.seenNoAge} patient${c.seenNoAge===1?'':'s'} seen without a birth date are not counted here.</p>`:'')]);
   S.push(['Hypertension and diabetes',D.vs===null?'':rpTab(['Condition','Patients seen','With a BP reading','BP under 140/90 (latest reading)'],c.chr.map(x=>[x.n,x.t,x.bp===undefined?'-':x.bp,x.bp===undefined?'-':x.ok+(x.bp?' ('+pct(x.ok,x.bp)+')':'')]),'')+'<p style="color:var(--mu);font-size:13px;margin:6px 0 0">Patients whose visit in this period has a matching ICD-10 code (I10-I15, E10-E14) or diagnosis wording. The BP target is a simple clinic measure, not an official indicator.</p>']);
   S.push(['Referrals by destination',D.vs===null?'':rpTab(['Referred to','Referrals'],c.rfd,'No referrals in this period.')]);
@@ -916,6 +948,8 @@ function rpCsv(){
   r.push([],['Morbidity'],['Diagnosis','Total','Male','Female','Under 5','5-17','18-59','60+']);c.morb.forEach(x=>r.push([x.n,x.t,x.M,x.F,x.u5,x.c,x.a,x.s]));
   r.push([],['Consultations by barangay'],['Barangay','Consultations']);c.brg.forEach(x=>r.push(x));
   r.push([],['YAKAP and patient registry'],['Registered patients',c.yak.pts],['FPE completed',c.yak.fpe],['YAKAP enrolled (all time)',c.yak.en],['YAKAP pending',c.yak.pend],['Enrolled within period',c.yak.enNew],['Enrolled patients seen within period',c.yak.enSeen]);
+  r.push([],['YAKAP data check'],['Level','Check','Count','Names']);ykIssues(D).forEach(x=>r.push([x.sev,x.t,x.n,x.names.join('; ')]));
+  {const e=encRows(D);if(e){r.push([],['Consultations per '+(e.mo?'month':'day')],[e.mo?'Month':'Date','Consultations','Different patients']);e.rows.forEach(x=>r.push(x))}}
   r.push([],['Patients seen by age and sex'],['Age group','Male','Female','Total']);c.seen.forEach(x=>r.push(x));
   r.push([],['Hypertension and diabetes'],['Condition','Patients seen','With a BP reading','BP under 140/90']);c.chr.forEach(x=>r.push([x.n,x.t,x.bp===undefined?'':x.bp,x.bp===undefined?'':x.ok]));
   r.push([],['Referrals by destination'],['Referred to','Referrals']);c.rfd.forEach(x=>r.push(x));
@@ -926,7 +960,8 @@ function rpCsv(){
 }
 /* ---------- Import / Export (patients, CSV) ---------- */
 const ioNorm=h=>String(h||'').toLowerCase().replace(/[^a-z0-9]/g,'');
-const IO_COL={ln:['lastname','last','surname','apelyido','ln'],fn:['firstname','first','givenname','pangalan','fn'],mn:['middlename','middle','mn','middleinitial'],sex:['sex','gender','kasarian'],dob:['birthdate','birthday','dob','dateofbirth','kapanganakan'],br:['barangay','brgy','br'],pu:['purok','street','streets','purokstreet','pu'],tel:['contact','contactnumber','contactno','phone','mobile','cellphone','tel','telephone'],hh:['household','householdid','hh','householdno']};
+const IO_COL={ln:['lastname','last','surname','apelyido','ln'],fn:['firstname','first','givenname','pangalan','fn'],mn:['middlename','middle','mn','middleinitial'],sex:['sex','gender','kasarian'],dob:['birthdate','birthday','dob','dateofbirth','kapanganakan'],br:['barangay','brgy','br'],pu:['purok','street','streets','purokstreet','pu'],tel:['contact','contactnumber','contactno','phone','mobile','cellphone','tel','telephone'],hh:['household','householdid','hh','householdno'],ph:['philhealth','philhealthno','philhealthnumber','philhealthpin','phic','pin'],yst:['yakapstatus','yakap','empanelmentstatus'],ydt:['yakapdate','enrolleddate','enrollmentdate','empanelmentdate'],yref:['yesreferenceno','yesreference','yesref','yesrefno']};
+const ioYak=v=>{const t=String(v||'').toLowerCase().trim();if(!t)return '';if(/enrol|empanel|active/.test(t))return 'enrolled';if(/pend/.test(t))return 'pending';if(/select|chose/.test(t))return 'selected';if(/^(none|no|not)/.test(t))return 'none';return null};
 let IOR=null,IO=null;
 function csvParse(t){
   t=t.replace(/^﻿/,'');
@@ -959,10 +994,15 @@ function ioAnalyze(rows,fmt){
   const miss=[['ln','last_name'],['fn','first_name'],['sex','sex'],['dob','birthdate'],['br','barangay']].filter(x=>col[x[0]]===undefined).map(x=>x[1]);
   if(miss.length)return{fatal:'The file is missing these columns: '+miss.join(', ')+'. Download the template to see the correct column names.'};
   const key=p=>[p.ln,p.fn,p.dob].map(x=>String(x).toLowerCase().replace(/\s+/g,' ').trim()).join('|');
-  const have=new Set(P.map(key)),seen=new Set(),pl=places(),canV=CROLES.includes(U.role),ok=[],bad=[],dup=[];let nopu=0,vaxN=0,offList=new Set();
+  const have=new Set(P.map(key)),havePh=new Set(P.filter(x=>x.ph).map(x=>phDigits(x.ph))),seenPh=new Set(),seen=new Set(),pl=places(),canV=CROLES.includes(U.role),ok=[],bad=[],dup=[];let nopu=0,vaxN=0,offList=new Set();
   rows.slice(1).forEach((r,i)=>{
     const g=k=>col[k]===undefined?'':String(r[col[k]]==null?'':r[col[k]]).trim().replace(/\s+/g,' '),line=i+2,err=[];
     const p={ln:g('ln'),fn:g('fn'),mn:g('mn'),sex:ioSex(g('sex')),dob:ioDate(g('dob'),fmt),br:g('br'),pu:g('pu'),tel:g('tel'),hh:g('hh'),vax:[]};
+    {const pr=g('ph');p.ph=pr?phFmt(pr):'';if(pr&&!phOk(pr))err.push('PhilHealth number must have 12 digits');
+     const ys=ioYak(g('yst'));if(ys===null)err.push('YAKAP status not understood (use Enrolled, Pending, Selected or None)');p.yst=ys||'';
+     const yd=g('ydt');p.ydt=yd?ioDate(yd,fmt):'';if(yd&&p.ydt===null)err.push('YAKAP date not understood');
+     p.yref=g('yref').toUpperCase();
+     if(p.yst==='enrolled'){if(!p.ph)err.push('enrolled patients need a PhilHealth number');if(!p.ydt)err.push('enrolled patients need a YAKAP date')}}
     if(!p.ln)err.push('last name missing');if(!p.fn)err.push('first name missing');
     if(!p.sex)err.push('sex must be M or F');
     if(p.dob===null)err.push('birthdate not understood');else if(!p.dob)err.push('birthdate missing');else if(p.dob>today())err.push('birthdate is in the future');
@@ -975,6 +1015,7 @@ function ioAnalyze(rows,fmt){
     const kk=key(p);
     if(have.has(kk)){dup.push({line,nm,why:'already registered'});return}
     if(seen.has(kk)){dup.push({line,nm,why:'repeated in this file'});return}
+    if(p.ph){const pd=phDigits(p.ph);if(havePh.has(pd)){dup.push({line,nm,why:'PhilHealth number already registered'});return}if(seenPh.has(pd)){dup.push({line,nm,why:'PhilHealth number repeated in this file'});return}seenPh.add(pd)}
     seen.add(kk);if(!p.pu){p.pu='Not recorded';nopu++}
     vaxN+=p.vax.length;ok.push(p)
   });
@@ -1014,7 +1055,7 @@ async function ioRun(){
     const flush=async()=>{if(!ops.length)return;const wb=writeBatch(db);ops.forEach(([r,d])=>wb.set(r,d));await wb.commit();pend.forEach(x=>P.push(x));done+=pend.length;ops=[];pend=[];b.textContent='Importing... '+done+' of '+n};
     for(let i=0;i<n;i++){
       const p=L[i],id='RHU-'+String(s0+i+1).padStart(6,'0'),hh=lab[i].old||'HH-'+(1000+h0+1+grp.get(lab[i].k));
-      const np={id,fn:p.fn,ln:p.ln,mn:p.mn,sex:p.sex,dob:p.dob,br:p.br,pu:p.pu,tel:p.tel,hh,consent:true,consentBy:U.name,createdDay:day,imported:true};
+      const np={id,fn:p.fn,ln:p.ln,mn:p.mn,sex:p.sex,dob:p.dob,br:p.br,pu:p.pu,tel:p.tel,hh,consent:true,consentBy:U.name,createdDay:day,imported:true,...(p.ph?{ph:p.ph}:{}),...(p.yst&&p.yst!=='none'?{yak:{st:p.yst,date:p.ydt||'',yes:p.yst==='enrolled',ref:p.yref||'',imported:true}}:{})};
       ops.push([doc(db,'patients',id),{...np,createdAt:serverTimestamp()}]);pend.push(np);
       p.vax.forEach(([k,d])=>ops.push([doc(db,'immunizations',id+'_'+k),{pid:id,pname:pn(np),vax:k,label:VAX.find(v=>v[0]===k)[1],d,by:U.uid,byName:U.name,at:serverTimestamp()}]));
       if(ops.length>=400)await flush()
@@ -1035,9 +1076,9 @@ function ioDl(name,rows){
 }
 function ioTemplate(){
   const br=places().length?places()[0].name:'San Isidro',vk=VAX.map(v=>v[0]);
-  ioDl('patient-import-template.csv',[['last_name','first_name','middle_name','sex','birthdate','barangay','purok','contact','household',...vk],
-    ['Dela Cruz','Maria','Santos','F','2025-03-14',br,'Purok 1','09171234567','FAM-1','2025-03-15','2025-03-15','2025-04-27',...vk.slice(3).map(()=>'')],
-    ['Dela Cruz','Ramon','Reyes','M','1985-07-02',br,'Purok 1','','FAM-1',...vk.map(()=>'')]])
+  ioDl('patient-import-template.csv',[['last_name','first_name','middle_name','sex','birthdate','barangay','purok','contact','household','philhealth_no','yakap_status','yakap_date','yes_reference_no',...vk],
+    ['Dela Cruz','Maria','Santos','F','2025-03-14',br,'Purok 1','09171234567','FAM-1','','','','','2025-03-15','2025-03-15','2025-04-27',...vk.slice(3).map(()=>'')],
+    ['Dela Cruz','Ramon','Reyes','M','1985-07-02',br,'Purok 1','','FAM-1','12-345678901-2','Enrolled','2026-01-15','ABC12345',...vk.map(()=>'')]])
 }
 const BKC=['patients','visits','prescriptions','labs','immunizations','prenatal','prenatalVisits','queue','stock','stockin','stocklog','vxstock','vxlog','audit','users'];
 async function backupAll(){
@@ -1065,7 +1106,7 @@ async function backupAll(){
 async function ioExport(){
   if(!isAdm())return;
   if(!await sConfirm('The file will contain personal information of '+P.length+' patients. Keep it safe. Do not send it through chat or social media.','Download patient list','Download',0))return;
-  const rows=[['patient_id','last_name','first_name','middle_name','sex','birthdate','barangay','purok','contact','household','registered','philhealth','yakap_status','yakap_date','fpe_date']].concat(P.slice().sort((a,b)=>a.id.localeCompare(b.id,undefined,{numeric:true})).map(p=>[p.id,p.ln,p.fn,p.mn||'',p.sex,p.dob,p.br,p.pu||'',p.tel||'',p.hh,p.createdDay||'',p.ph||'',(p.yak||{}).st||'none',(p.yak||{}).date||'',(p.fpe||{}).date||'']));
+  const rows=[['patient_id','last_name','first_name','middle_name','sex','birthdate','barangay','purok','contact','household','registered','philhealth','yakap_status','yakap_date','yes_reference_no','philhealth_check_date','fpe_date']].concat(P.slice().sort((a,b)=>a.id.localeCompare(b.id,undefined,{numeric:true})).map(p=>[p.id,p.ln,p.fn,p.mn||'',p.sex,p.dob,p.br,p.pu||'',p.tel||'',p.hh,p.createdDay||'',p.ph||'',(p.yak||{}).st||'none',(p.yak||{}).date||'',(p.yak||{}).ref||'',((p.yak||{}).pcu||{}).date||'',(p.fpe||{}).date||'']));
   ioDl('patients-'+today()+'.csv',rows);await lg('Exported patient list ('+P.length+' patients)')
 }
 const iop=()=>{
@@ -1419,33 +1460,86 @@ function dhPaint(){
   if(all.length&&!use3d&&DH3.st!=='loading'&&DH3.st!=='fail')dh3Load(sexName);
   if(use3d){const slot=$('dh3d');if(slot){slot.onmousedown=e=>{if(e.button===1)e.preventDefault()};slot.onauxclick=e=>{if(e.button===1)e.preventDefault()};slot.appendChild(DH3.el);dh3Resize();dh3Apply(sexName,counts,DH.sys)}}
 }
-const YAK_STATUS=[['none','Not enrolled'],['pending','Pending (YES slip not signed)'],['enrolled','Enrolled']];
+const YAK_STATUS=[['none','Not enrolled'],['selected','Chose our clinic (FPE and YES still to do)'],['pending','Pending (YES slip not signed)'],['enrolled','Enrolled']];
 const yakLabel=st=>(YAK_STATUS.find(x=>x[0]===st)||YAK_STATUS[0])[1];
+const PCU_M=[['liveness','PhilHealth Check (face liveness)'],['otp','Verification code (OTP)'],['id','Valid ID']];
+const pcuToday=p=>!!(p.yak&&p.yak.pcu&&p.yak.pcu.ok&&p.yak.pcu.date===today());
+const yakRenew=p=>{const y=p.yak||{};return y.st==='enrolled'&&!!y.date&&dayDiff(today(),y.date)>=365};
+// What an FPE still lacks (older FPE records were saved before these questions existed)
+const fpeGaps=f=>{const h=(f&&f.hx)||{},g=[];if(!(h.pmh&&h.pmh.length))g.push('medical history');if(!(h.fh&&h.fh.length))g.push('family history');if(!h.imm)g.push('immunization history');return g};
 const yakCard=(p,upd)=>{
-  const y=p.yak||{st:'none'},ok=y.st==='enrolled';
-  return `<div class="cd" id="yakc" style="border-left:4px solid ${ok?'var(--ok,#16a34a)':'var(--mu)'}"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 class="h3i">${pfSvg('shield',20)}YAKAP empanelment</h3><div style="display:flex;gap:8px">${CROLES.includes(U.role)?`<button type="button" class="bt${p.fpe?' g':''}" onclick="fpeOpen('${p.id}')">${p.fpe?'View / edit FPE':'Start FPE'}</button>`:''}${upd?`<button type="button" class="bt g" onclick="yakOpen('${p.id}')">Update</button>`:''}</div></div><div style="margin-top:8px"><b>Status:</b> <span class="tg ${ok?'ok':'mt'}">${E(yakLabel(y.st))}</span></div><div style="margin-top:4px"><b>PhilHealth number:</b> ${p.ph?E(p.ph):'<span style="color:var(--mu)">Not recorded. Required to enroll.</span>'}</div>${y.date?`<div style="margin-top:4px"><b>Enrolled on:</b> ${E(y.date)}</div>`:''}<div style="margin-top:4px"><b>YES slip signed:</b> ${y.yes?'Yes':'No'}</div><div style="margin-top:4px"><b>First Patient Encounter (FPE):</b> ${p.fpe?'Done on '+E(p.fpe.date):'<span style="color:var(--mu)">Not done yet</span>'}</div></div>`
+  const y=p.yak||{st:'none'},ok=y.st==='enrolled',pc=y.pcu,on=!!y.st&&y.st!=='none';
+  const row=(l,v)=>`<div style="margin-top:4px"><b>${l}:</b> ${v}</div>`,mu=t=>`<span style="color:var(--mu)">${t}</span>`;
+  return `<div class="cd" id="yakc" style="border-left:4px solid ${ok?'var(--ok,#16a34a)':'var(--mu)'}"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 class="h3i">${pfSvg('shield',20)}YAKAP empanelment</h3><div style="display:flex;gap:8px;flex-wrap:wrap">${CROLES.includes(U.role)?`<button type="button" class="bt${p.fpe?' g':''}" onclick="fpeOpen('${p.id}')">${p.fpe?'View / edit FPE':'Start FPE'}</button>`:''}${upd&&on?`<button type="button" class="bt g" onclick="pcuOpen('${p.id}')">PhilHealth Check</button>`:''}${upd?`<button type="button" class="bt g" onclick="yakOpen('${p.id}')">Update</button>`:''}</div></div>`
+  +`<div style="margin-top:8px"><b>Status:</b> <span class="tg ${ok?'ok':'mt'}">${E(yakLabel(y.st))}</span>${yakRenew(p)?' <span class="tg wa">Renewal due</span>':''}</div>`
+  +row('PhilHealth number',p.ph?E(p.ph):mu('Not recorded. Required to enroll.'))
+  +(y.date?row('Enrolled on',E(y.date)):'')
+  +row('YES slip signed',y.yes?'Yes':'No')
+  +row('YES reference number',y.ref?E(y.ref):mu('Not recorded'))
+  +row('First Patient Encounter (FPE)',p.fpe?'Done on '+E(p.fpe.date)+(fpeGaps(p.fpe).length?' <span class="tg wa">Needs update</span>':''):mu('Not done yet'))
+  +(on?row('PhilHealth Check',pc?`${E(pc.date)} | ${E((PCU_M.find(m=>m[0]===pc.method)||['',pc.method])[1])}${pc.no?' | '+E(pc.no):''} <span class="tg ${pc.ok?(pcuToday(p)?'ok':'mt'):'er'}">${pc.ok?(pcuToday(p)?'Done today':'Not done today'):'Not verified'}</span>`:mu('Not recorded')+' <span class="tg mt">Not done today</span>'):'')
+  +`</div>`
 };
 function yakOpen(id){
   const p=P.find(x=>x.id===id);if(!p)return;
   const y=p.yak||{st:'none'};
-  fmShow('YAKAP empanelment',pn(p),`<label>Status</label><select id="yk1">${YAK_STATUS.map(x=>`<option value="${x[0]}" ${x[0]===y.st?'selected':''}>${x[1]}</option>`).join('')}</select><label style="margin-top:10px">Enrollment date</label><input id="yk2" type="date" max="${today()}" value="${E(y.date||'')}"><label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input id="yk3" type="checkbox" style="width:auto" ${y.yes?'checked':''}><span>Patient signed the YAKAP Empanelment Slip (YES)</span></label><div class="er2" id="yke"></div>`,'Save',`yakSave('${id}')`)
+  fmShow('YAKAP empanelment',pn(p),`<label>Status</label><select id="yk1">${YAK_STATUS.map(x=>`<option value="${x[0]}" ${x[0]===y.st?'selected':''}>${x[1]}</option>`).join('')}</select><label style="margin-top:10px">Enrollment date</label><input id="yk2" type="date" max="${today()}" value="${E(y.date||'')}"><label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input id="yk3" type="checkbox" style="width:auto" ${y.yes?'checked':''}><span>Patient signed the YAKAP Empanelment Slip (YES)</span></label><label style="margin-top:10px">YES reference number</label><input id="yk4" maxlength="40" autocomplete="off" placeholder="From the YES transaction" value="${E(y.ref||'')}" style="text-transform:uppercase"><div class="er2" id="yke"></div>`,'Save',`yakSave('${id}')`)
 }
+// Record the result of the PhilHealth Check done in PhilHealth's own system (the app does not connect to it)
+function pcuOpen(id){
+  const p=P.find(x=>x.id===id);if(!p)return;const c=(p.yak||{}).pcu||{};
+  fmShow('PhilHealth Check',pn(p),`<label>How was the patient verified?</label><select id="pc1">${PCU_M.map(m=>`<option value="${m[0]}" ${m[0]===(c.method||'liveness')?'selected':''}>${m[1]}</option>`).join('')}</select><label style="margin-top:10px">Date of the check</label><input id="pc2" type="date" max="${today()}" value="${E(today())}"><label style="margin-top:10px">Transaction number (optional)</label><input id="pc3" maxlength="40" autocomplete="off" style="text-transform:uppercase"><label style="margin-top:10px">Result</label><select id="pc4"><option value="1">Verified</option><option value="0">Not verified</option></select><p style="color:var(--mu);font-size:13px;margin:10px 0 0">This records the result of the check you did in PhilHealth's own system. This app does not connect to it.</p><div class="er2" id="pce"></div>`,'Save',`pcuSave('${id}')`)
+}
+async function pcuSave(id){
+  const p=P.find(x=>x.id===id),er=$('pce');if(!p)return;
+  const d=$('pc2').value,no=$('pc3').value.trim().toUpperCase();
+  if(!d||d>today())return er.textContent='Enter the date of the check. It cannot be in the future.';
+  if(no&&!/^[A-Z0-9\-\/]{3,40}$/.test(no))return er.textContent='The transaction number can only have letters, numbers, dashes and slashes.';
+  const y={...(p.yak||{st:'none'}),pcu:{date:d,method:$('pc1').value,no,ok:$('pc4').value==='1',by:U.name}};
+  fmBusy(true);
+  try{
+    await updateDoc(doc(db,'patients',id),{yak:y,yakBy:U.name,yakAt:serverTimestamp()});
+    p.yak=y;await lg('PhilHealth Check '+id+(y.pcu.ok?' verified':' not verified'));fmClose();
+    const c=$('yakc');if(c)c.outerHTML=yakCard(p,true);
+    const bn=$('ykban');if(bn&&pcuToday(p))bn.remove();
+    sDone('The PhilHealth Check was saved.','Saved')
+  }catch(x){fmBusy(false);er.textContent=x.code==='permission-denied'?'You do not have permission to edit patients.':'Could not save. Check your connection.'}
+}
+const yakBan=p=>{const y=p.yak;if(!y||!y.st||y.st==='none'||pcuToday(p))return '';
+  return `<div class="cd" id="ykban" style="border-left:4px solid var(--wa)"><b style="color:var(--wa)">YAKAP:</b> no successful PhilHealth Check is recorded for today. ${canEdit()?`<button type="button" class="bt g" style="margin-left:6px" onclick="pcuOpen('${p.id}')">Record it now</button>`:'Ask the front desk to record it.'} You can still continue the consultation.</div>`};
 const FPE_EDU=['Healthy diet','Physical activity','Smoking cessation','Alcohol use','Medication adherence','Danger signs and when to return'];
+const FPE_PMH=['Hypertension','Diabetes','Asthma','Tuberculosis','Heart disease','Stroke','Kidney disease','Cancer','Thyroid disease','Allergy'];
+const FPE_FH=['Hypertension','Diabetes','Heart disease','Stroke','Cancer','Kidney disease','Asthma','Tuberculosis','Mental illness'];
+const FPE_IMM=['Complete for age','Incomplete','None','Not known'];
+const fpeChk=(cls,list,sel)=>`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:2px 12px">${list.concat(['None']).map(x=>`<label style="display:flex;gap:8px;align-items:center;font-size:14px;color:var(--tx);margin:2px 0"><input type="checkbox" class="${cls}" style="width:auto" value="${E(x)}" ${(sel||[]).includes(x)?'checked':''} onchange="fpeNone(this,'${cls}')"><span>${x==='None'?'<b>None</b>':E(x)}</span></label>`).join('')}</div>`;
+// "None" excludes the other boxes, and any other box clears "None"
+function fpeNone(el,cls){document.querySelectorAll('.'+cls).forEach(c=>{if(c===el)return;if(el.value==='None'&&el.checked)c.checked=false;else if(el.value!=='None'&&el.checked&&c.value==='None')c.checked=false})}
+function fpeCalc(){
+  const w=parseFloat(($('fp8')||{}).value),h=parseFloat(($('fp9')||{}).value),b=(($('fp5')||{}).value||'').trim(),o=[];
+  if(w>0&&h>0){const m=Math.round(w/Math.pow(h/100,2)*10)/10;o.push('BMI '+m+' ('+(m<18.5?'underweight':m<23?'normal':m<25?'overweight':'obese')+', Asia-Pacific cut-offs)')}
+  const m2=b.match(/^(\d{2,3})\/(\d{2,3})$/);if(m2)o.push('BP '+(+m2[1]>=140||+m2[2]>=90?'is at or above 140/90: recheck and consider the diagnosis':'is below 140/90'));
+  const el=$('fpcalc');if(el)el.textContent=o.join('. ')
+}
 function fpeOpen(id){
   const p=P.find(x=>x.id===id);if(!p)return;
   const f=p.fpe||{hx:{},scr:{},edu:[]},h=f.hx||{},c=f.scr||{};
   const yn=(i,v)=>`<select id="${i}"><option value="">Select</option>${['No','Yes'].map(o=>`<option ${v===o?'selected':''}>${o}</option>`).join('')}</select>`;
-  fmShow('First Patient Encounter (FPE)',pn(p)+' | '+age(p.dob),`<h3 style="margin:0 0 6px">1. History</h3><label>Past medical and surgical history</label><textarea id="fp1" rows="2" maxlength="1000">${E(h.past!==undefined?h.past:(p.mh||''))}</textarea><label style="margin-top:8px">Family history</label><textarea id="fp2" rows="2" maxlength="1000" placeholder="e.g. Hypertension, diabetes, cancer">${E(h.fam||'')}</textarea><div class="fm" style="margin-top:8px"><div><label>Smoker</label>${yn('fp3',h.smoker)}</div><div><label>Alcohol use</label>${yn('fp4',h.alcohol)}</div></div><h3 style="margin:14px 0 6px">2. Screening</h3><div class="fm"><div><label>BP (mmHg)</label><input id="fp5" placeholder="120/80" maxlength="7" value="${E(c.bp||'')}"></div><div><label>Heart rate (bpm)</label><input id="fp6" type="number" min="20" max="250" value="${E(c.hr||'')}"></div><div><label>Temperature (C)</label><input id="fp7" type="number" step="0.1" min="30" max="45" value="${E(c.temp||'')}"></div><div><label>Weight (kg)</label><input id="fp8" type="number" step="0.1" min="1" max="400" value="${E(c.wt||'')}"></div><div><label>Height (cm)</label><input id="fp9" type="number" step="0.1" min="30" max="250" value="${E(c.ht||'')}"></div></div><label style="margin-top:8px">Screening notes</label><textarea id="fp10" rows="2" maxlength="1000">${E(c.notes||'')}</textarea><h3 style="margin:14px 0 6px">3. Health education given</h3>${FPE_EDU.map((x,i)=>`<label style="display:flex;gap:8px;align-items:center;margin-top:4px"><input type="checkbox" class="fpe" style="width:auto" value="${E(x)}" ${(f.edu||[]).includes(x)?'checked':''}><span>${x}</span></label>`).join('')}<div class="er2" id="fpee"></div>`,'Save FPE',`fpeSave('${id}')`)
+  fmShow('First Patient Encounter (FPE)',pn(p)+' | '+age(p.dob),`<h3 style="margin:0 0 6px">1. History</h3><label>Past medical history (tick all that apply, or None)</label>${fpeChk('fpm',FPE_PMH,h.pmh)}<label style="margin-top:8px">Other past medical or surgical history (optional)</label><textarea id="fp1" rows="2" maxlength="1000">${E(h.past!==undefined?h.past:(p.mh||''))}</textarea><label style="margin-top:10px">Family history (tick all that apply, or None)</label>${fpeChk('ffh',FPE_FH,h.fh)}<label style="margin-top:8px">Other family history (optional)</label><textarea id="fp2" rows="2" maxlength="1000" placeholder="e.g. Mother had a stroke at 60">${E(h.fam||'')}</textarea><div class="fm" style="margin-top:8px"><div><label>Smoker</label>${yn('fp3',h.smoker)}</div><div><label>Alcohol use</label>${yn('fp4',h.alcohol)}</div><div><label>Immunization history</label><select id="fp11"><option value="">Select</option>${FPE_IMM.map(o=>`<option ${h.imm===o?'selected':''}>${o}</option>`).join('')}</select></div></div><h3 style="margin:14px 0 6px">2. Screening</h3><div class="fm"><div><label>BP (mmHg)</label><input id="fp5" placeholder="120/80" maxlength="7" oninput="fpeCalc()" value="${E(c.bp||'')}"></div><div><label>Heart rate (bpm)</label><input id="fp6" type="number" min="20" max="250" value="${E(c.hr||'')}"></div><div><label>Temperature (C)</label><input id="fp7" type="number" step="0.1" min="30" max="45" value="${E(c.temp||'')}"></div><div><label>Weight (kg)</label><input id="fp8" type="number" step="0.1" min="1" max="400" oninput="fpeCalc()" value="${E(c.wt||'')}"></div><div><label>Height (cm)</label><input id="fp9" type="number" step="0.1" min="30" max="250" oninput="fpeCalc()" value="${E(c.ht||'')}"></div></div><div id="fpcalc" style="color:var(--mu);font-size:13px;margin-top:6px"></div><label style="margin-top:8px">Screening notes</label><textarea id="fp10" rows="2" maxlength="1000">${E(c.notes||'')}</textarea><h3 style="margin:14px 0 6px">3. Health education given</h3>${FPE_EDU.map((x,i)=>`<label style="display:flex;gap:8px;align-items:center;margin-top:4px"><input type="checkbox" class="fpe" style="width:auto" value="${E(x)}" ${(f.edu||[]).includes(x)?'checked':''}><span>${x}</span></label>`).join('')}<div class="er2" id="fpee"></div>`,'Save FPE',`fpeSave('${id}')`);
+  setTimeout(fpeCalc,0)
 }
 async function fpeSave(id){
   const p=P.find(x=>x.id===id),er=$('fpee'),g=i=>$(i).value.trim();if(!p)return;
   const wt=parseFloat(g('fp8')),ht=parseFloat(g('fp9'));
   if(g('fp5')&&!/^\d{2,3}\/\d{2,3}$/.test(g('fp5')))return er.textContent='BP must look like 120/80.';
+  const pmh=[...document.querySelectorAll('.fpm:checked')].map(x=>x.value),fh=[...document.querySelectorAll('.ffh:checked')].map(x=>x.value);
+  if(!pmh.length)return er.textContent='Tick the past medical history, or tick None.';
+  if(!fh.length)return er.textContent='Tick the family history, or tick None.';
+  if(!g('fp11'))return er.textContent='Choose the immunization history.';
   if(!g('fp3')||!g('fp4'))return er.textContent='Answer the smoker and alcohol questions.';
   const edu=[...document.querySelectorAll('.fpe:checked')].map(x=>x.value);
   if(!edu.length)return er.textContent='Select at least one health education topic.';
   const bmi=wt&&ht?Math.round(wt/Math.pow(ht/100,2)*10)/10:'';
-  const fpe={date:(p.fpe&&p.fpe.date)||today(),by:(p.fpe&&p.fpe.by)||U.name,hx:{past:g('fp1'),fam:g('fp2'),smoker:g('fp3'),alcohol:g('fp4')},scr:{bp:g('fp5'),hr:g('fp6'),temp:g('fp7'),wt:g('fp8'),ht:g('fp9'),bmi,notes:g('fp10')},edu};
+  const fpe={date:(p.fpe&&p.fpe.date)||today(),by:(p.fpe&&p.fpe.by)||U.name,hx:{pmh,fh,imm:g('fp11'),past:g('fp1'),fam:g('fp2'),smoker:g('fp3'),alcohol:g('fp4')},scr:{bp:g('fp5'),hr:g('fp6'),temp:g('fp7'),wt:g('fp8'),ht:g('fp9'),bmi,notes:g('fp10')},edu};
   fmBusy(true);
   try{
     await updateDoc(doc(db,'patients',id),{fpe,fpeAt:serverTimestamp()});
@@ -1456,14 +1550,16 @@ async function fpeSave(id){
 }
 async function yakSave(id){
   const p=P.find(x=>x.id===id),er=$('yke');if(!p)return;
-  const y={st:$('yk1').value,date:$('yk2').value,yes:$('yk3').checked};
+  const y={...(p.yak||{}),st:$('yk1').value,date:$('yk2').value,yes:$('yk3').checked,ref:$('yk4').value.trim().toUpperCase()};
+  if(y.ref&&!/^[A-Z0-9\-\/]{4,40}$/.test(y.ref))return er.textContent='The YES reference number can only have letters, numbers, dashes and slashes (4 to 40 characters).';
   if(y.st==='enrolled'){
     if(!p.ph)return er.textContent='Add the patient PhilHealth number first (Edit patient).';
     if(!p.fpe)return er.textContent='Complete the First Patient Encounter (FPE) first.';
     if(!y.yes)return er.textContent='The YES slip must be signed before the patient is enrolled.';
+    if(!y.ref)return er.textContent='Enter the YES reference number.';
     if(!y.date)return er.textContent='Enter the enrollment date.';
   }
-  if(y.st==='none'){y.date='';y.yes=false}
+  if(y.st==='none'){y.date='';y.yes=false;y.ref=''}
   fmBusy(true);
   try{
     await updateDoc(doc(db,'patients',id),{yak:y,yakBy:U.name,yakAt:serverTimestamp()});
@@ -1977,24 +2073,54 @@ function rxWarn(){
 }
 function rxListHtml(){
   if(RSK===null)rxStock().then(rxPaint);
-  return RXL.length?`<div class="ov"><table><thead><tr><th>Medicine</th><th>Dose</th><th>Frequency</th><th>Duration</th><th>Qty</th><th></th></tr></thead><tbody>${RXL.map((i,k)=>`<tr><td>${E(i.drug)}${(c=>c&&c[0]!=='ok'?`<br><span class="tg ${c[0]}">${E(c[1])}</span>`:'')(rxChk(i.drug,i.qty))}${(h=>h.length?`<br><span class="tg er">Allergy</span> <small style="color:var(--er)">${E(algMsg(h,i.drug))}</small>`:'')(rxAlg(i.drug))}</td><td>${E(i.dose)}</td><td>${E(i.freq)}</td><td>${E(i.dur||'')}</td><td>${E(i.qty||'')}</td><td style="white-space:nowrap"><button type="button" class="bt g" onclick="rxOpen(${k})">Edit</button> <button type="button" class="bt g dn" onclick="rmRx(${k})">Remove</button></td></tr>`).join('')}</tbody></table></div>`:'<p style="color:var(--mu);margin:0 0 8px">No medicine added yet.</p>'
+  return RXL.length?`<div class="ov"><table><thead><tr><th>Medicine</th><th>Dose</th><th>Frequency</th><th>Duration</th><th>Qty</th><th></th></tr></thead><tbody>${RXL.map((i,k)=>`<tr><td>${E(i.drug)}${(i.form||i.route)?`<br><small style="color:var(--mu)">${E([i.form,i.route].filter(Boolean).join(' · '))}</small>`:''}${(c=>c&&c[0]!=='ok'?`<br><span class="tg ${c[0]}">${E(c[1])}</span>`:'')(rxChk(i.drug,i.qty))}${(h=>h.length?`<br><span class="tg er">Allergy</span> <small style="color:var(--er)">${E(algMsg(h,i.drug))}</small>`:'')(rxAlg(i.drug))}</td><td>${E(i.dose)}</td><td>${E(i.freq)}</td><td>${E(i.dur||'')}</td><td>${E(i.qty||'')}</td><td style="white-space:nowrap"><button type="button" class="bt g" onclick="rxOpen(${k})">Edit</button> <button type="button" class="bt g dn" onclick="rmRx(${k})">Remove</button></td></tr>`).join('')}</tbody></table></div>`:'<p style="color:var(--mu);margin:0 0 8px">No medicine added yet.</p>'
 }
 // Keep the "Send patient to" tick boxes in step with the lab request and the prescription, until the doctor changes a box by hand.
 function snSync(){[['lab',()=>($('lt')&&$('lt').value.split(',').some(t=>t.trim()))],['pharmacy',()=>RXL.length>0]].forEach(([k,f])=>{const el=$('sn-'+k);if(el&&!el.dataset.t)el.checked=!!f()})}
 const rxPaint=()=>{const l=$('rxs');if(l)l.innerHTML=rxListHtml();snSync();dSave()};
+const RX_FORMS=['Tablet','Capsule','Syrup or suspension','Drops','Cream or ointment','Inhaler','Injection','Sachet or powder','Other'];
+const RX_ROUTES=['Oral','Topical','Inhalation','Eye (ophthalmic)','Ear (otic)','Nose (nasal)','Under the tongue','Rectal','Vaginal','Injection (IM/IV/SC)'];
+// Quantity = units per intake x times a day x days, only when all three can be read
+function rxCalcQty(freq,dur,per){
+  const f=String(freq||'').toLowerCase(),d=String(dur||'').toLowerCase();let n=0,m;
+  if(m=f.match(/(\d+)\s*(?:x|times?)\b/))n=+m[1];
+  else if(m=f.match(/every\s*(\d+)\s*h|\bq\s*(\d+)\s*h/))n=24/(+m[1]||+m[2]);
+  else if(/\b(qid|four times)\b/.test(f))n=4;
+  else if(/\b(tid|thrice|three times)\b/.test(f))n=3;
+  else if(/\b(bid|twice|two times)\b/.test(f))n=2;
+  else if(/\b(od|qd|daily|once)\b/.test(f))n=1;
+  let days=0;if(m=d.match(/(\d+(?:\.\d+)?)\s*(day|week|wk|month|mo)/))days=+m[1]*(/^(week|wk)/.test(m[2])?7:/^mo/.test(m[2])?30:1);
+  const u=Number(per);if(!(n>0&&days>0&&u>0))return null;
+  return{q:Math.ceil(u*n*days),txt:per+' x '+(Math.round(n*10)/10)+' a day x '+days+' days'}
+}
+function rxAuto(){
+  const q=$('rm5'),a=$('rma');if(!q||!a)return;
+  const r=rxCalcQty($('rm3').value,$('rm4').value,$('rm8').value);
+  if(!r){a.innerHTML=''}
+  else{if(!q.dataset.m)q.value=r.q;a.innerHTML='Quantity worked out from '+E(r.txt)+': <b>'+r.q+'</b>'+(q.dataset.m&&Number(q.value)!==r.q?' <a href="#" onclick="rxUse('+r.q+');return false">Use '+r.q+'</a>':'')}
+  rxWarn()
+}
+function rxManual(){const q=$('rm5');if(q){if(q.value==='')delete q.dataset.m;else q.dataset.m=1}rxAuto()}
+function rxUse(n){const q=$('rm5');if(!q)return;q.value=n;delete q.dataset.m;rxAuto()}
 function rxOpen(k){
-  const i=k==null?{}:RXL[k],f=(id,l,ph,v,t)=>`<div><label>${l}</label><input id="${id}" ${t||''} placeholder="${ph}" value="${E(v||'')}" autocomplete="off"></div>`;
-  fmShow(k==null?'Add medicine':'Edit medicine','',`<div class="fm" style="grid-template-columns:1fr">${f('rm1','Medicine','e.g. Paracetamol',i.drug,'list="rml" oninput="rxWarn()"')}<div id="rmw" style="margin-top:-6px"></div><datalist id="rml">${RSK?Object.values(RSK).map(v=>`<option value="${E(v.name)}">`).join(''):''}</datalist>${f('rm2','Dose','e.g. 500 mg',i.dose)}${f('rm3','Frequency','e.g. 3 times a day',i.freq)}${f('rm4','Duration (optional)','e.g. 7 days',i.dur)}${f('rm5','Qty (optional)','e.g. 21',i.qty,'type="number" min="1" oninput="rxWarn()"')}</div><div class="er2" id="rme"></div>`,k==null?'Add':'Save',`rxSave(${k==null?-1:k})`);
+  const i=k==null?{}:RXL[k],f=(id,l,ph,v,t)=>`<div><label>${l}</label><input id="${id}" ${t||''} placeholder="${ph}" value="${E(v||'')}" autocomplete="off"></div>`,
+    sel=(id,l,list,v)=>`<div><label>${l}</label><select id="${id}"><option value="">Select</option>${list.map(o=>`<option ${o===v?'selected':''}>${o}</option>`).join('')}</select></div>`;
+  fmShow(k==null?'Add medicine':'Edit medicine','',`<div class="fm" style="grid-template-columns:1fr">${f('rm1','Medicine','e.g. Paracetamol',i.drug,'list="rml" oninput="rxWarn()"')}<div id="rmw" style="margin-top:-6px"></div><datalist id="rml">${RSK?Object.values(RSK).map(v=>`<option value="${E(v.name)}">`).join(''):''}</datalist>${f('rm2','Dose','e.g. 500 mg',i.dose)}<div class="fm" style="grid-template-columns:1fr 1fr">${sel('rm6','Form',RX_FORMS,i.form)}${sel('rm7','Route',RX_ROUTES,i.route||'Oral')}</div>${f('rm3','Frequency','e.g. 3 times a day',i.freq,'oninput="rxAuto()"')}${f('rm4','Duration (optional)','e.g. 7 days',i.dur,'oninput="rxAuto()"')}${f('rm8','Units per intake (optional)','e.g. 1 for one tablet',i.per,'type="number" min="0.25" step="any" oninput="rxAuto()"')}${f('rm5','Qty (optional)','e.g. 21',i.qty,'type="number" min="1" oninput="rxManual()"')}<div id="rma" style="margin-top:-6px;font-size:13px;color:var(--mu)"></div></div><div class="er2" id="rme"></div>`,k==null?'Add':'Save',`rxSave(${k==null?-1:k})`);
+  if(i.qty){const q=$('rm5');if(q)q.dataset.m=1}
+  rxAuto();
   rxStock().then(()=>{const dl=$('rml');if(dl&&RSK)dl.innerHTML=Object.values(RSK).map(v=>`<option value="${E(v.name)}">`).join('');rxWarn()});
   const o=$('fmo');if(o)o.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'){e.preventDefault();$('fmok').click()}})
 }
 async function rxSave(k){
-  const g=id=>$(id).value.trim(),it={drug:g('rm1'),dose:g('rm2'),freq:g('rm3'),dur:g('rm4'),qty:g('rm5')},er=$('rme');
+  const g=id=>$(id).value.trim(),it={drug:g('rm1'),dose:g('rm2'),freq:g('rm3'),dur:g('rm4'),qty:g('rm5'),form:g('rm6'),route:g('rm7'),per:g('rm8')},er=$('rme');
   if(!it.drug)return er.textContent='Enter the medicine name.';
   if(!it.dose||!it.freq)return er.textContent='Enter the dose and the frequency.';
+  if(!it.route)return er.textContent='Choose the route, for example Oral.';
   if(it.qty&&!(Number(it.qty)>=1))return er.textContent='Qty must be 1 or more.';
   const ah=rxAlg(it.drug);
   if(ah.length&&!await sConfirm(algMsg(ah,it.drug)+' Prescribe it anyway?','Allergy warning','Prescribe anyway',1))return;
+  const nk=x=>String(x||'').toLowerCase().replace(/[^a-z]/g,'');
+  if(RXL.some((x,j)=>j!==k&&nk(x.drug)&&nk(x.drug)===nk(it.drug))&&!await sConfirm(it.drug+' is already on this prescription. Adding it again can give the patient a double dose. Add it anyway?','Same medicine twice','Add anyway',1))return;
   if(k>=0)RXL[k]=it;else RXL.push(it);
   fmClose();rxPaint()
 }
@@ -2002,13 +2128,13 @@ const rmRx=k=>{RXL.splice(k,1);rxPaint()};
 function consForm(){
   const p=P.find(x=>x.id===cp),qx=Q.find(e=>e.id===cq)||null,qv=(qx&&qx.vitals)||{},VK={v1:'bps',v2:'bpd',v3:'t',v4:'pr',v5:'rr',v6:'o2',v7:'wt',v8:'ht'},f=(id,l,ph)=>`<div><label>${l}</label><input id="${id}" type="number" step="any" inputmode="decimal" placeholder="${ph}" value="${qv[VK[id]]??''}"></div>`;
   return `<button class="bt g" onclick="cancelC()">Back</button><div class="cd" style="margin-top:12px"><h2 style="margin:0">${E(pn(p))}</h2><div style="color:var(--mu)">${p.id} | ${age(p.dob)} | ${p.sex==='M'?'Male':'Female'} | ${E(p.pu+', '+p.br)}</div></div>
-${ahCard(p,true)}${qx&&(!Object.keys(qv).length||!qx.reason)?`<div class="cd" style="border-left:4px solid var(--wa)"><b style="color:var(--wa)">Heads-up:</b> ${[!Object.keys(qv).length?'no vitals recorded yet':'',!qx.reason?'no reason for visit recorded yet':''].filter(Boolean).join(' and ')}. You can still continue; fill them in below if needed.</div>`:''}<div id="pnban"></div>${(setTimeout(()=>pnBanner(p.id),0),'')}${(setTimeout(dRestore,0),'')}
+${ahCard(p,true)}${qx&&(!Object.keys(qv).length||!qx.reason)?`<div class="cd" style="border-left:4px solid var(--wa)"><b style="color:var(--wa)">Heads-up:</b> ${[!Object.keys(qv).length?'no vitals recorded yet':'',!qx.reason?'no reason for visit recorded yet':''].filter(Boolean).join(' and ')}. You can still continue; fill them in below if needed.</div>`:''}${yakBan(p)}<div id="pnban"></div>${(setTimeout(()=>pnBanner(p.id),0),'')}${(setTimeout(dRestore,0),'')}
 <div class="cd"><h3 style="margin-top:0">Vitals</h3><div class="fm">${f('v1','BP systolic (mmHg)','120')}${f('v2','BP diastolic (mmHg)','80')}${f('v3','Temperature (°C)','36.5')}${f('v4','Pulse (bpm)','80')}${f('v5','Respiratory rate (/min)','18')}${f('v6','SpO2 (%)','98')}${f('v7','Weight (kg)','')}${f('v8','Height (cm)','')}</div></div>
 <div class="cd"><h3 style="margin-top:0">Consultation</h3><label>Chief complaint</label><textarea id="cc" rows="2">${E((qx&&qx.reason)||'')}</textarea><label style="margin-top:10px">ICD-10 diagnosis (the first one is the primary)</label><div id="icdchips"></div><input id="icdq" placeholder="Search by code or name, e.g. I10 or hypertension" autocomplete="off" oninput="icdSearch()"><div id="icdres" style="display:none;border:1px solid var(--bd,#ccc);border-radius:8px;margin-top:4px;max-height:220px;overflow:auto"></div><label style="margin-top:10px">Diagnosis description</label><textarea id="dx" rows="2"></textarea><label style="margin-top:10px">Treatment / notes (optional)</label><textarea id="tx" rows="3"></textarea></div>
 <div class="cd"><h3 style="margin-top:0">Lab tests (optional)</h3><input id="lt" list="ltl" oninput="snSync()" onchange="snSync()" placeholder="e.g. CBC, Urinalysis (separate with commas)"><datalist id="ltl">${labList().map(t=>`<option value="${E(t)}">`).join('')}</datalist></div>
 <div class="cd"><h3 style="margin-top:0">Prescription</h3><div id="rxs">${rxListHtml()}</div><button type="button" class="bt g" style="margin-top:4px" onclick="rxOpen()">Add medicine</button></div>
 <div class="cd"><h3 style="margin-top:0">Follow-up (optional)</h3><div class="fm"><div><label>Come back on</label><input id="fu1" type="date" min="${dstr(-1)}"></div><div><label>Reason (optional)</label><input id="fu2" maxlength="120" placeholder="e.g. BP recheck, lab results" autocomplete="off"></div></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${[[3,'3 days'],[7,'1 week'],[14,'2 weeks'],[30,'1 month']].map(([n,l])=>`<button type="button" class="bt g" onclick="fuQuick(${n})">${l}</button>`).join('')}<button type="button" class="bt g" onclick="$('fu1').value=''">Clear</button></div></div>
-<div class="cd"><label style="display:flex;gap:8px;align-items:center"><input id="rf" type="checkbox" style="width:auto" onchange="$('rfb').style.display=this.checked?'grid':'none'"><span>Refer this patient to another facility</span></label><div class="fm" id="rfb" style="display:none;margin-top:10px"><div><label>Refer to</label><input id="rf1" placeholder="e.g. Provincial Hospital"></div><div><label>Reason</label><input id="rf2"></div><div><label>Urgency</label><select id="rf3"><option>Routine</option><option>Urgent</option><option>Emergency</option></select></div></div></div>
+<div class="cd"><label style="display:flex;gap:8px;align-items:center"><input id="rf" type="checkbox" style="width:auto" onchange="$('rfb').style.display=this.checked?'grid':'none'"><span>Refer this patient to another facility</span></label><div class="fm" id="rfb" style="display:none;margin-top:10px"><div><label>Refer to</label><input id="rf1" list="rfl" placeholder="e.g. Provincial Hospital" autocomplete="off">${rfDl()}</div><div><label>Reason</label><input id="rf2"></div><div><label>Urgency</label><select id="rf3"><option>Routine</option><option>Urgent</option><option>Emergency</option></select></div></div></div>
 <div class="cd"><h3 style="margin-top:0">Send patient to</h3><p style="color:var(--mu);margin-top:0">Shown on the waiting-area display. Laboratory and Pharmacy are ticked automatically when you add a lab test or a prescription. You can change them. Laboratory runs at the same time as the other stations, so the patient does not wait for lab results before going to the Pharmacy. Leave all unticked and the patient is done.</p><div style="display:flex;gap:18px;flex-wrap:wrap">${[['lab','Laboratory'],['imm','Immunization'],['pharmacy','Pharmacy']].map(([k,l])=>`<label style="display:flex;gap:8px;align-items:center"><input id="sn-${k}" type="checkbox" style="width:auto" onchange="this.dataset.t=1"><span>${l}</span></label>`).join('')}</div></div>
 <div class="er2" id="ce"></div><div style="display:flex;gap:10px"><button class="bt" id="cs2" onclick="saveC()">Save consultation</button><button class="bt g" onclick="cancelC()">Back</button>${cq?`<button class="bt g" onclick="recallQ('${cq}',this)">Call again</button><button class="bt g" onclick="releaseQ('${cq}')">Return to waiting list</button>`:''}</div>`}
 /* Draft: keeps what the doctor typed in an open consultation, so a refresh does not lose it. Stored in this browser tab only and cleared on sign-out. */
@@ -3192,10 +3318,19 @@ function ntp(){
 }
 
 /* ---------- Settings page (admin and developer): clinic details and lists the health center can change without the developer ---------- */
-const SET_T=[['lh','Clinic details'],['pl','Barangays'],['rm','Rooms'],['snd','Sound'],['lab','Lab tests'],['rs','Visit reasons'],['icd','Diagnosis codes']];
+const SET_T=[['lh','Clinic details'],['pl','Barangays'],['rm','Rooms'],['snd','Sound'],['lab','Lab tests'],['rs','Visit reasons'],['rf','Referral partners'],['icd','Diagnosis codes']];
 let setCur='lh';
 const RSDEF=['Check-up','Fever','Cough and colds','Prenatal check-up','Immunization','Dressing / wound care','Follow-up','Medical certificate'];
 const rsList=()=>Array.isArray(S.visitReasons)?S.visitReasons:RSDEF;
+const RFDEF=['Provincial Hospital','District Hospital','Dental clinic','Optometry clinic'];
+const rfList=()=>Array.isArray(S.refPartners)?S.refPartners:RFDEF;
+const rfDl=()=>`<datalist id="rfl">${rfList().map(x=>`<option value="${E(x)}">`).join('')}</datalist>`;
+const refCard=()=>`<div class="cd"><h3 style="margin-top:0">Referral partners</h3><p style="color:var(--mu);margin-top:0;font-size:14px">Hospitals and clinics you refer patients to, including your dental and optometry arrangements. They show as suggestions in the "Refer to" box in Consultation. Staff can still type any other name. Type a name and press Enter to add it. Click the &times; to remove one.</p>${ceBox('rfp',rfList(),'e.g. Municipal Dental Clinic',40,80)}<div class="er2" id="rfe"></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="bt" onclick="setRefs()">Save list</button><button class="bt g" onclick="ceReset('rfp',RFDEF)">Use the default list</button></div></div>`;
+async function setRefs(){
+  const er=$('rfe'),l=CE.rfp.slice(0,40);er.textContent='';
+  try{await setDoc(doc(db,'meta','settings'),{refPartners:l,by:U.name,at:serverTimestamp()},{merge:true});S.refPartners=l;await lg('Referral partners updated ('+l.length+')');ceSaved('rfp');sDone('Referral partners saved.')}
+  catch(x){er.textContent=x.code==='permission-denied'?'You do not have permission. Publish the latest firestore.rules first (the settings rule must allow refPartners).':'Could not save the list. Check your connection.'}
+}
 const rsDl=()=>`<datalist id="rsl">${rsList().map(x=>`<option value="${E(x)}">`).join('')}</datalist>`;
 function setTab(k){setCur=k;document.querySelectorAll('.stp').forEach(e=>e.style.display=e.dataset.t===k?'block':'none');document.querySelectorAll('.stt button').forEach(b=>b.className='bt'+(b.dataset.t===k?'':' g'))}
 const labTestsCard=()=>`<div class="cd"><h3 style="margin-top:0">Lab tests offered</h3><p style="color:var(--mu);margin-top:0;font-size:14px">These show as suggestions when a doctor requests a lab test. Type a test name and press Enter to add it. Click the &times; to remove one. Applies the next time each person logs in.</p>${ceBox('lbt',labList(),'e.g. Hemoglobin A1c',80,60)}<div class="er2" id="lte"></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="bt" onclick="setLabTests()">Save list</button><button class="bt g" onclick="ceReset('lbt',LDEF)">Use the default list</button></div></div>`;
@@ -3228,7 +3363,7 @@ async function setIcdCustom(){
 const icdCard=()=>{CE.icd=icdCustom().map(x=>({c:x.c,n:x.n,s:x.s||'othr'}));CE0.icd=JSON.stringify(CE.icd);setTimeout(icdPaintC,0);
   return `<div class="cd"><h3 style="margin-top:0">Diagnosis codes (ICD-10)</h3><p style="color:var(--mu);margin-top:0;font-size:14px">The app already has ${ICD10.length} common primary care diagnoses. Add any code that is missing here. It then appears in the diagnosis search in Consultation. If you add a code that is already built in, your version is used.</p><div class="fm"><div><label>ICD-10 code</label><input id="icc" placeholder="E11.9" maxlength="10" style="text-transform:uppercase"></div><div style="grid-column:span 2"><label>Diagnosis name</label><input id="icn" placeholder="Type 2 diabetes mellitus without complications" maxlength="120" onkeydown="if(event.key==='Enter'){event.preventDefault();icdAddC()}"></div><div><label>Body system</label><select id="ics">${DH_SYSTEMS.map(d=>`<option value="${d[0]}"${d[0]==='othr'?' selected':''}>${E(d[1])}</option>`).join('')}</select></div></div><div style="margin-top:8px"><button type="button" class="bt g" onclick="icdAddC()">Add to list</button></div><div id="icdl" style="margin-top:12px"></div><div id="icds" style="font-size:13px;color:var(--mu);margin-top:6px"></div><div class="er2" id="icde"></div><button class="bt" style="margin-top:10px" onclick="setIcdCustom()">Save codes</button></div>`};
 const setPg=()=>`<h2 style="margin-top:0">Settings</h2><p style="color:var(--mu);margin-top:-6px">Change your clinic details and lists here. Pick a tab, make your changes, then press the Save button on that tab. Permissions and roles stay with the developer.</p><div class="dt stt">${SET_T.map(([k,t])=>`<button class="bt${setCur===k?'':' g'}" data-t="${k}" onclick="setTab('${k}')">${t}</button>`).join('')}</div>`
-  +[['lh',lhCard],['pl',placesCard],['rm',roomsCard],['snd',soundCard],['lab',labTestsCard],['rs',reasonsCard],['icd',icdCard]].map(([k,f])=>`<div class="stp" data-t="${k}" style="display:${setCur===k?'block':'none'}">${f()}</div>`).join('');
+  +[['lh',lhCard],['pl',placesCard],['rm',roomsCard],['snd',soundCard],['lab',labTestsCard],['rs',reasonsCard],['rf',refCard],['icd',icdCard]].map(([k,f])=>`<div class="stp" data-t="${k}" style="display:${setCur===k?'block':'none'}">${f()}</div>`).join('');
 
 /* ---------- Prenatal ---------- */
 // One document per pregnancy in "prenatal"; every prenatal visit is a document in "prenatalVisits".
@@ -3609,6 +3744,6 @@ document.addEventListener('change',e=>{
 });
 addEventListener('keydown',e=>{if(e.key==='Escape'&&DPS){dpClose();e.stopImmediatePropagation()}},true);
 addEventListener('resize',dpPlace);addEventListener('scroll',dpPlace,true);
-Object.assign(window,{gsrKey,LDEF,setIcdCustom,ceAdd,ceKey,ceRm,ceReset,icdAddC,icdRmC,roomStep,dh3Hold,dh3Spin,icdSearch,icdPick,icdRemove,dh3SetDrag,dhSet,dh3Layer,dh3Zoom,dh3Reset,yakOpen,yakSave,fpeOpen,fpeSave,ntMute,ntToggle,ntGo,setTab,setReasons,RSDEF,invTab,invSetK,invSq,invSetT,invSetR,invQuick,invPrintStock,invCsvStock,invPrintRo,invCsvRo,invPrintHist,invCsvHist,invPrintSum,invCsvSum,callQ,oxOpen,oxPick,oxSave,setLabAttach,setLabRole,lbPick,lbRm,lbView,lbVX,stCall,stDone,stBack,snSync,phIn,rfSetF,rfSq,rfSet,rfRet,mcSetR,mcApply,mcSq,mcDoc,mcCsv,rxDspOpen,rxDspChg,rxDspGo,rxWarn,qNew,rxOpen,rxSave,vxIn,vxInSave,vxAdj,vaChg,vxAdjSave,fuQuick,fuDone,fuAll,fuSetF,fuSetT,fuSetB,fuSq,fuPrint,pnSetF,pnSetB,pnSq,pnPrint,pnPick,pnFind,pnForm,pnEdd,pnSave,pnVisit,pnNv,pnVisitSave,pnClose,pnCloseSave,pnBanner,rmRx,rpGo,rpPreset,rpPrint,rpCsv,ioFile,ioShow,ioRun,ioTemplate,ioExport,goBack,dmOpen,dmMed,dmClose,dmGo,stSearch,stFlt,siOpen,siClose,siSum,siSave,saOpen,saChg,saSave,slF,slCsv,ahOpen,ahSave,dxPer,dxPick,pSort,addDev,removeDev,plSum,dvTab,annDuChange,$,rows,go,out,doLogin,doSetup,view,save,addStaff,setActive,loadDemo,setPower,setIdle,viewAs,imSet,imGive,setLabTests,lbSave,setVitalsRole,setReasonRole,rOpen,rSave,qClose,backupAll,stNew,dispense,stSave,stAdd,fmClose,stFill,seClose,seSave,vOpen,vSave,removeUser,editP,saveEdit,delP,sq,openHH,addMember,qAdd,qAskV,qVGo,qVX,qAddP,qSearch,qCancel,startQ,startC,releaseQ,brChg,savePlaces,plRow,apApprove,apReject,saveRxApprove,setRxRole,editLic,lhPick,lhNoLogo,lhSave,printRx,certOpen,certGo,setAnnRole,setSound,postAnn,clearAnn,recallQ,setMyRoom,setRooms,cSearch,rmRx,saveC,cancelC});
+Object.assign(window,{gsrKey,LDEF,setIcdCustom,ceAdd,ceKey,ceRm,ceReset,icdAddC,icdRmC,roomStep,dh3Hold,dh3Spin,icdSearch,icdPick,icdRemove,dh3SetDrag,dhSet,dh3Layer,dh3Zoom,dh3Reset,yakOpen,yakSave,fpeOpen,fpeSave,pcuOpen,pcuSave,fpeNone,fpeCalc,rxAuto,rxManual,rxUse,setRefs,RFDEF,ntMute,ntToggle,ntGo,setTab,setReasons,RSDEF,invTab,invSetK,invSq,invSetT,invSetR,invQuick,invPrintStock,invCsvStock,invPrintRo,invCsvRo,invPrintHist,invCsvHist,invPrintSum,invCsvSum,callQ,oxOpen,oxPick,oxSave,setLabAttach,setLabRole,lbPick,lbRm,lbView,lbVX,stCall,stDone,stBack,snSync,phIn,rfSetF,rfSq,rfSet,rfRet,mcSetR,mcApply,mcSq,mcDoc,mcCsv,rxDspOpen,rxDspChg,rxDspGo,rxWarn,qNew,rxOpen,rxSave,vxIn,vxInSave,vxAdj,vaChg,vxAdjSave,fuQuick,fuDone,fuAll,fuSetF,fuSetT,fuSetB,fuSq,fuPrint,pnSetF,pnSetB,pnSq,pnPrint,pnPick,pnFind,pnForm,pnEdd,pnSave,pnVisit,pnNv,pnVisitSave,pnClose,pnCloseSave,pnBanner,rmRx,rpGo,rpPreset,rpPrint,rpCsv,ioFile,ioShow,ioRun,ioTemplate,ioExport,goBack,dmOpen,dmMed,dmClose,dmGo,stSearch,stFlt,siOpen,siClose,siSum,siSave,saOpen,saChg,saSave,slF,slCsv,ahOpen,ahSave,dxPer,dxPick,pSort,addDev,removeDev,plSum,dvTab,annDuChange,$,rows,go,out,doLogin,doSetup,view,save,addStaff,setActive,loadDemo,setPower,setIdle,viewAs,imSet,imGive,setLabTests,lbSave,setVitalsRole,setReasonRole,rOpen,rSave,qClose,backupAll,stNew,dispense,stSave,stAdd,fmClose,stFill,seClose,seSave,vOpen,vSave,removeUser,editP,saveEdit,delP,sq,openHH,addMember,qAdd,qAskV,qVGo,qVX,qAddP,qSearch,qCancel,startQ,startC,releaseQ,brChg,savePlaces,plRow,apApprove,apReject,saveRxApprove,setRxRole,editLic,lhPick,lhNoLogo,lhSave,printRx,certOpen,certGo,setAnnRole,setSound,postAnn,clearAnn,recallQ,setMyRoom,setRooms,cSearch,rmRx,saveC,cancelC});
 ['stAdd','siOpen','pnVisit','pnForm','vxIn'].forEach(fmWrap);
 </script></body></html>
